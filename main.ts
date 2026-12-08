@@ -98,6 +98,14 @@ const DEPTH_MID_CAP = 180_000_000n; // stake cap 0.18 SOL
 // gone or deployed at a loss), halve every new stake until it
 // recovers. Protects the 50% max-drawdown guardrail with margin.
 const BRAKE_CASH = 7_000_000_000n;
+// Stall exit: a position held past 300 slots that is still under
+// +5% with no inbound flow is dead capital. Recycling the slot into
+// a fresh curve beats waiting for the 900-slot time stop, because
+// open-position slots (max 5) are the scarcest resource in a sprint
+// where hundreds of curves launch inside the window.
+const STALL_SLOTS = 300;
+const STALL_MAX_GAIN_NUM = 21n; // value < 1.05x cost = 21/20
+const STALL_MAX_GAIN_DEN = 20n;
 
 interface TapeTrade {
   slot: number;
@@ -388,6 +396,17 @@ function main(): void {
       if (!sell && slot - h.openedSlot > MAX_HOLD_SLOTS) sell = true;
       // Flow fade: heavy net outflow means the crowd is leaving.
       if (!sell && netFlow(s, slot, FADE_SLOTS) < -FADE_NET_OUTFLOW) {
+        sell = true;
+      }
+      // Stall exit: old, barely green, and nobody is buying any
+      // more — free the slot for a curve with a live tape.
+      if (
+        !sell &&
+        cost > 0n &&
+        slot - h.openedSlot > STALL_SLOTS &&
+        v.n * STALL_MAX_GAIN_DEN < cost * STALL_MAX_GAIN_NUM * v.d &&
+        netFlow(s, slot, FADE_SLOTS) <= 0n
+      ) {
         sell = true;
       }
       if (sell) {
