@@ -78,6 +78,26 @@ const FLATTEN_AFTER = 52_500;
 // itself (+40% value with flow still inbound). Convexity is where
 // raw-PnL sprints are won; averaging down is never allowed.
 const PYRAMID_MIN_FLOW = 300_000_000n; // 0.3 SOL net inflow / 30 slots
+// Partial take-profit ladder: bank 40% of a position at 1.8x cost,
+// let the remaining 60% ride the trailing stop. A sprint decided by
+// one or two runners should not give a near-double back in full.
+const PARTIAL_TP_NUM = 9n; // 1.8x = 9/5
+const PARTIAL_TP_DEN = 5n;
+const PARTIAL_SELL_NUM = 2n; // sell 2/5 of tokens
+const PARTIAL_SELL_DEN = 5n;
+// Tape-quality guards: one whale sell or one wallet doing most of
+// the buying means the "broad flow" signal is fake breadth.
+const MAX_SINGLE_SELL = 800_000_000n; // 0.8 SOL single sell = reject
+// Depth-aware sizing: shallow curves get smaller stakes than the
+// inflow tier alone would grant, because exit slippage eats edge.
+const DEPTH_SHALLOW = 12_000_000_000n; // reserve < 12 SOL
+const DEPTH_SHALLOW_CAP = 100_000_000n; // stake cap 0.10 SOL
+const DEPTH_MID = 20_000_000_000n; // reserve < 20 SOL
+const DEPTH_MID_CAP = 180_000_000n; // stake cap 0.18 SOL
+// Drawdown brake: if cash falls under 7 SOL (30% of starting stack
+// gone or deployed at a loss), halve every new stake until it
+// recovers. Protects the 50% max-drawdown guardrail with margin.
+const BRAKE_CASH = 7_000_000_000n;
 
 interface TapeTrade {
   slot: number;
@@ -106,6 +126,7 @@ interface HeldInfo {
   tokens: bigint;
   exiting: boolean;
   added: boolean; // pyramid add already sent for this position
+  tookPartial: boolean; // 1.8x partial take-profit already sent
 }
 
 const mints = new Map<string, MintState>();
@@ -279,6 +300,7 @@ function main(): void {
           tokens,
           exiting: false,
           added: false,
+          tookPartial: false,
         };
         heldInfo.set(mint, h);
       }
@@ -316,6 +338,34 @@ function main(): void {
       if (!s || s.completed || !s.lastPrice) continue;
       const v = valueRatio(h.tokens, s.lastPrice);
       const cost = h.cost;
+      // Partial take-profit ladder rung: at 1.8x cost, bank 40% of
+      // the tokens and let the rest ride. The peak tracker is
+      // rebased to the remaining 60% so the trailing stop measures
+      // the surviving position, not the pre-sale whole.
+      if (
+        !h.tookPartial &&
+        cost > 0n &&
+        slot - (firstSlot ?? slot) <= FLATTEN_AFTER &&
+        v.n * PARTIAL_TP_DEN >= cost * PARTIAL_TP_NUM * v.d &&
+        v.n * 5n < cost * 13n * v.d
+      ) {
+        const sellTokens = (h.tokens * PARTIAL_SELL_NUM) / PARTIAL_SELL_DEN;
+        if (sellTokens > 0n) {
+          h.tookPartial = true;
+          h.peakValueNum = v.n * (PARTIAL_SELL_DEN - PARTIAL_SELL_NUM);
+          h.peakValueDen = v.d * PARTIAL_SELL_DEN;
+          const clientId = nextId("t");
+          s.pending.push({ clientId, seq });
+          pushOrder({
+            side: "sell",
+            client_id: clientId,
+            mint,
+            token_amount: sellTokens.toString(),
+            max_slippage_bps: SELL_SLIPPAGE_BPS,
+          });
+          continue;
+        }
+      }
       let sell = false;
       // Flatten near the end of the 6-hour window.
       if (slot - (firstSlot ?? slot) > FLATTEN_AFTER) sell = true;
@@ -446,6 +496,8 @@ function main(): void {
       let buySol = 0n;
       let sellSol = 0n;
       let buys = 0;
+      let maxSingleBuy = 0n;
+      let maxSingleSell = 0n;
       let startPrice: Ratio | null = null;
       let high: Ratio | null = null;
       let last: Ratio | null = null;
@@ -460,8 +512,10 @@ function main(): void {
           buySol += t.sol;
           buys += 1;
           buyers.add(t.user);
+          if (t.sol > maxSingleBuy) maxSingleBuy = t.sol;
         } else {
           sellSol += t.sol;
+          if (t.sol > maxSingleSell) maxSingleSell = t.sol;
         }
         if (high === null || cmpRatio(t.price, high) > 0) high = t.price;
         last = t.price;
@@ -470,18 +524,31 @@ function main(): void {
       const netInflow = buySol - sellSol;
       if (netInflow < MIN_NET_INFLOW) continue;
       if (buySol * 5n < sellSol * 8n) continue; // buys >= 1.6x sells
+      // Tape quality: a whale already dumping, or one wallet behind
+      // most of the buying, invalidates the breadth signal.
+      if (maxSingleSell > MAX_SINGLE_SELL) continue;
+      if (maxSingleBuy * 5n > buySol * 3n) continue; // >60% one wallet
       if (!startPrice || !high || !last) continue;
       // Price up 10%..180% over the window, within 12% of its high.
       if (cmpRatio(last, scaleRatio(startPrice, 11n, 10n)) < 0) continue;
       if (cmpRatio(last, scaleRatio(startPrice, 14n, 5n)) > 0) continue;
       if (cmpRatio(last, scaleRatio(high, 22n, 25n)) < 0) continue;
 
-      const target =
+      let target =
         netInflow >= STRONG_INFLOW
           ? STAKE_STRONG
           : netInflow >= MID_INFLOW
             ? STAKE_MID
             : STAKE_BASE;
+      // Depth-aware cap: shallow reserves cannot absorb tier stakes
+      // without paying the edge back in slippage on both sides.
+      if (s.realQuote < DEPTH_SHALLOW && target > DEPTH_SHALLOW_CAP) {
+        target = DEPTH_SHALLOW_CAP;
+      } else if (s.realQuote < DEPTH_MID && target > DEPTH_MID_CAP) {
+        target = DEPTH_MID_CAP;
+      }
+      // Drawdown brake: halve stakes while cash is under 7 SOL.
+      if (cash < BRAKE_CASH) target = target / 2n;
       const size = buySize(s, target);
       if (size < MIN_COUNTED_BUY) continue;
       const clientId = nextId("b");
